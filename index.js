@@ -328,8 +328,9 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
           if (!d) continue;
           for (const kodeRup of d.rup.filter(k => rupKita.has(k))) {
             await db.prepare(`INSERT INTO spse_paket (kode_rup, kode_spse, jenis, tahun, nama_spse, tahap, hps, nilai_kontrak, metode, satker, url, ditemukan, diperbarui)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kode_rup) DO UPDATE SET kode_spse=excluded.kode_spse, tahap=excluded.tahap, hps=excluded.hps,
-              nilai_kontrak=excluded.nilai_kontrak, diperbarui=excluded.diperbarui`)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kode_rup) DO UPDATE SET kode_spse=excluded.kode_spse, nama_spse=excluded.nama_spse, tahap=excluded.tahap, hps=excluded.hps,
+              nilai_kontrak=excluded.nilai_kontrak, metode=excluded.metode, url=excluded.url, diperbarui=excluded.diperbarui
+              WHERE excluded.tahap NOT LIKE '%Dibatalkan%' OR spse_paket.tahap LIKE '%Dibatalkan%'`)      // paket batal tidak menimpa paket ulang/aktif
               .bind(kodeRup, x.kode, jenis, tahun, x.nama ?? null, x.tahap ?? null, x.hps ?? null, nilaiKontrak(x.kontrak), x.metode ?? null, d.satker ?? null, d.url ?? null, t0, t0).run();
             await db.prepare('DELETE FROM spse_cari WHERE kode_rup=?').bind(kodeRup).run();
             hasil.ditemukan++; if (kodeRup === c.kode) ketemu = true;
