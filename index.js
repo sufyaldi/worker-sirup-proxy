@@ -211,6 +211,159 @@ async function apiDetail(request, ctx, jenis, kode) {
   return res;
 }
 
+/* ------------------------------ SPSE KEMENAG ------------------------------ */
+// Mencocokkan paket RUP IAIN Parepare (Tender/Seleksi/Pengadaan Langsung) dengan paket di
+// spse.inaproc.id/kemenag melalui Kode RUP, lalu memperbarui tahapan, HPS dan nilai kontrak.
+// Dibuat hemat: hanya paket IAIN Parepare yang dicari (puluhan permintaan, bukan ribuan).
+const SPSE = 'https://spse.inaproc.id/kemenag';
+const SPSE_UA = 'Mozilla/5.0 (IAIN Parepare SIRUP Portal; +https://sirup.iainpare.ac.id)';
+const SPSE_JENIS = {
+  tender:    { page: 'lelang',    dt: 'lelang', detail: 'pengumumanlelang', iTahap: 3, iHps: 4, iMetode: 6, iKontrak: 10 },
+  nontender: { page: 'nontender', dt: 'pl',     detail: 'pengumumanpl',     iTahap: 3, iHps: 4, iMetode: 5, iKontrak: 8 },
+};
+const metodeKeJenis = m => {
+  m = String(m || '').toLowerCase();
+  if (/tender|seleksi/.test(m)) return 'tender';
+  if (/pengadaan langsung|penunjukan langsung/.test(m)) return 'nontender';
+  return null;                                   // E-Purchasing, Dikecualikan, Swakelola: tidak lewat SPSE
+};
+const strip = s => String(s ?? '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+
+// Sesi SPSE: ambil cookie + authenticityToken dari halaman daftar
+async function spseSesi(jenis, tahun, budget) {
+  const J = SPSE_JENIS[jenis];
+  budget.n++;
+  const r = await fetch(`${SPSE}/${J.page}?tahun=${tahun}&instansiId=K1`, { headers: { 'User-Agent': SPSE_UA, 'Accept': 'text/html' } });
+  const html = await r.text();
+  const tok = (html.match(/authenticityToken\s*=\s*'([^']+)'/) || [])[1];
+  if (!tok) throw new Error('token SPSE tidak ditemukan');
+  const sc = typeof r.headers.getSetCookie === 'function' ? r.headers.getSetCookie() : (r.headers.get('set-cookie') ? [r.headers.get('set-cookie')] : []);
+  const cookie = sc.map(c => c.split(';')[0]).join('; ');
+  return { jenis, tahun, tok, cookie };
+}
+
+async function spseCari(s, kata, budget) {
+  const J = SPSE_JENIS[s.jenis];
+  const p = new URLSearchParams(); p.append('draw', '1');
+  for (let i = 0; i < 6; i++) {
+    const ok = i === 3 ? 'false' : 'true';         // kolom Tahapan tidak bisa dicari/diurutkan
+    p.append(`columns[${i}][data]`, String(i)); p.append(`columns[${i}][name]`, '');
+    p.append(`columns[${i}][searchable]`, ok); p.append(`columns[${i}][orderable]`, ok);
+    p.append(`columns[${i}][search][value]`, ''); p.append(`columns[${i}][search][regex]`, 'false');
+  }
+  p.append('order[0][column]', '5'); p.append('order[0][dir]', 'desc');
+  p.append('start', '0'); p.append('length', '25');
+  p.append('search[value]', kata); p.append('search[regex]', 'false');
+  p.append('authenticityToken', s.tok);
+  budget.n++;
+  const r = await fetch(`${SPSE}/dt/${J.dt}?rekanan=&tahun=${s.tahun}&instansiId=K1`, { method: 'POST', body: p, headers: {
+    'User-Agent': SPSE_UA, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest',
+    'Accept': 'application/json, text/javascript, */*; q=0.01', 'Referer': `${SPSE}/${J.page}?tahun=${s.tahun}&instansiId=K1`, ...(s.cookie ? { 'Cookie': s.cookie } : {}),
+  } });
+  if (!r.ok) throw new Error('SPSE dt HTTP ' + r.status);
+  const j = await r.json();
+  return (j.data || []).map(x => ({
+    kode: String(x[0]), nama: strip(x[1]), tahap: strip(x[J.iTahap]), hps: strip(x[J.iHps]),
+    metode: strip(x[J.iMetode]), kontrak: strip(x[J.iKontrak]),
+  }));
+}
+
+async function spseDetail(jenis, kodeSpse, budget) {
+  const J = SPSE_JENIS[jenis];
+  budget.n++;
+  const url = `${SPSE}/${J.page}/${kodeSpse}/${J.detail}`;
+  const r = await fetch(url, { headers: { 'User-Agent': SPSE_UA, 'Accept': 'text/html' } });
+  if (!r.ok) return null;
+  const t = strip(await r.text());
+  const iR = t.indexOf('Kode RUP Nama Paket Sumber Dana');
+  const blokRup = iR > -1 ? t.slice(iR + 31, iR + 700).split(/Tanggal Pembuatan|Tahap Paket|K\/L\/PD|Satuan Kerja/)[0] : '';
+  const rup = [...new Set((blokRup.match(/\b\d{7,10}\b/g) || []))];
+  const satker = ((t.match(/Satuan Kerja\s+(.{3,90}?)\s+(Jenis Pengadaan|Kategori|Metode Pengadaan|Sistem Pengadaan|Tahun Anggaran|Nilai Pagu|Lokasi)/) || [])[1] || '').trim();
+  return { rup, satker, url };
+}
+
+const nilaiKontrak = s => (/belum dibuat/i.test(s || '') ? null : (s || null));
+const kataKunci = nama => String(nama).replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 6).join(' ');
+
+async function sinkronSpse(env, tahunList, maxReq = 45) {
+  const db = env.DB, t0 = now(), budget = { n: 0 }, hasil = { diperbarui: 0, ditemukan: 0, dicari: 0, galat: [] };
+  const sesi = {};
+  const getSesi = async (jenis, tahun) => (sesi[jenis + tahun] ||= await spseSesi(jenis, tahun, budget));
+
+  for (const tahun of tahunList) {
+    if (budget.n >= maxReq) break;
+    // 1) Perbarui paket yang sudah cocok dan belum selesai
+    const { results: cocok } = await db.prepare(
+      "SELECT * FROM spse_paket WHERE tahun=? AND (tahap IS NULL OR tahap NOT LIKE '%Selesai%') ORDER BY diperbarui ASC").bind(tahun).all();
+    for (const s of cocok) {
+      if (budget.n >= maxReq) break;
+      try {
+        const rows = await spseCari(await getSesi(s.jenis, tahun), s.kode_spse, budget);
+        const x = rows.find(r => r.kode === s.kode_spse);
+        if (x) { await db.prepare('UPDATE spse_paket SET nama_spse=?, tahap=?, hps=?, nilai_kontrak=?, metode=?, diperbarui=? WHERE kode_spse=?')
+          .bind(x.nama, x.tahap, x.hps, nilaiKontrak(x.kontrak), x.metode, t0, s.kode_spse).run(); hasil.diperbarui++; }
+      } catch (e) { hasil.galat.push(String(e.message || e)); break; }
+    }
+    // 2) Cari paket IAIN Parepare yang belum ditemukan (dicoba ulang paling cepat 3 hari sekali)
+    const batas = new Date(Date.now() - 3 * 86400000).toISOString();
+    const { results: calon } = await db.prepare(`SELECT p.kode, p.nama, p.metode FROM paket p
+        LEFT JOIN spse_paket s ON s.kode_rup = p.kode
+        LEFT JOIN spse_cari c ON c.kode_rup = p.kode
+      WHERE p.tahun=? AND p.jenis='penyedia' AND p.aktif=1 AND s.kode_rup IS NULL AND (c.terakhir IS NULL OR c.terakhir < ?)
+      ORDER BY c.terakhir IS NOT NULL, p.pagu DESC`).bind(tahun, batas).all();
+    const { results: semuaRup } = await db.prepare("SELECT kode FROM paket WHERE tahun BETWEEN ? AND ? AND jenis='penyedia'").bind(tahun - 1, tahun + 1).all();
+    const rupKita = new Set(semuaRup.map(r => r.kode));
+    for (const c of calon) {
+      const jenis = metodeKeJenis(c.metode); if (!jenis) continue;
+      if (budget.n >= maxReq - 4) break;
+      hasil.dicari++;
+      try {
+        const rows = await spseCari(await getSesi(jenis, tahun), kataKunci(c.nama), budget);
+        const { results: dikenal } = await db.prepare('SELECT kode_spse FROM spse_paket').all();
+        const sudah = new Set(dikenal.map(r => r.kode_spse));
+        let ketemu = false;
+        for (const x of rows.slice(0, 4)) {
+          if (sudah.has(x.kode) || budget.n >= maxReq) continue;
+          const d = await spseDetail(jenis, x.kode, budget);
+          if (!d) continue;
+          for (const kodeRup of d.rup.filter(k => rupKita.has(k))) {
+            await db.prepare(`INSERT INTO spse_paket (kode_rup, kode_spse, jenis, tahun, nama_spse, tahap, hps, nilai_kontrak, metode, satker, url, ditemukan, diperbarui)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kode_rup) DO UPDATE SET kode_spse=excluded.kode_spse, tahap=excluded.tahap, hps=excluded.hps,
+              nilai_kontrak=excluded.nilai_kontrak, diperbarui=excluded.diperbarui`)
+              .bind(kodeRup, x.kode, jenis, tahun, x.nama, x.tahap, x.hps, nilaiKontrak(x.kontrak), x.metode, d.satker, d.url, t0, t0).run();
+            await db.prepare('DELETE FROM spse_cari WHERE kode_rup=?').bind(kodeRup).run();
+            hasil.ditemukan++; if (kodeRup === c.kode) ketemu = true;
+          }
+          sudah.add(x.kode);
+          if (ketemu) break;
+        }
+        if (!ketemu) await db.prepare('INSERT INTO spse_cari (kode_rup, terakhir) VALUES (?,?) ON CONFLICT(kode_rup) DO UPDATE SET terakhir=excluded.terakhir, percobaan=percobaan+1').bind(c.kode, t0).run();
+      } catch (e) { hasil.galat.push(String(e.message || e)); break; }
+    }
+  }
+  hasil.permintaan = budget.n;
+  return hasil;
+}
+
+async function apiSpse(env, tahun) {
+  const db = env.DB;
+  const { results: cocok } = await db.prepare(`SELECT s.*, p.nama, p.pagu, p.metode AS metode_rup, p.waktu FROM spse_paket s
+      JOIN paket p ON p.kode = s.kode_rup AND p.jenis='penyedia' WHERE s.tahun=? ORDER BY p.pagu DESC`).bind(tahun).all();
+  const { results: belum } = await db.prepare(`SELECT p.kode, p.nama, p.pagu, p.metode, p.waktu FROM paket p
+      LEFT JOIN spse_paket s ON s.kode_rup = p.kode
+      WHERE p.tahun=? AND p.jenis='penyedia' AND p.aktif=1 AND s.kode_rup IS NULL ORDER BY p.pagu DESC`).bind(tahun).all();
+  const last = await db.prepare('SELECT MAX(diperbarui) AS t FROM spse_paket WHERE tahun=?').bind(tahun).first();
+  return {
+    tahun,
+    paket: cocok.map(r => ({ kodeRup: r.kode_rup, kodeSpse: r.kode_spse, jenis: r.jenis, nama: r.nama, namaSpse: r.nama_spse, pagu: r.pagu,
+      metode: r.metode || r.metode_rup, tahap: r.tahap, hps: r.hps, nilaiKontrak: r.nilai_kontrak, url: r.url, waktu: r.waktu })),
+    belumDitemukan: belum.filter(b => metodeKeJenis(b.metode)).map(b => ({ kode: b.kode, nama: b.nama, pagu: b.pagu, metode: b.metode, waktu: b.waktu })),
+    bukanSpse: belum.filter(b => !metodeKeJenis(b.metode)).length,
+    diperbarui: last?.t || null,
+    sumber: SPSE,
+  };
+}
+
 /* ------------------------------ HANDLER ------------------------------ */
 export default {
   async fetch(request, env, ctx) {
@@ -226,6 +379,16 @@ export default {
       if (p === '/riwayat') {
         const t = parseInt(url.searchParams.get('tahun') || '0', 10) || null;
         return json(await apiRiwayat(env, t));
+      }
+      if (p === '/spse') {
+        const t = parseInt(url.searchParams.get('tahun') || tahunIni(), 10);
+        if (!(t >= TAHUN_AWAL && t <= tahunIni() + 1)) return json({ error: 'tahun tidak valid' }, 60, 400);
+        return json(await apiSpse(env, t));
+      }
+      if (p === '/sync-spse') {
+        if (!env.SYNC_KEY || url.searchParams.get('key') !== env.SYNC_KEY) return json({ error: 'tidak diizinkan' }, 0, 403);
+        const t = parseInt(url.searchParams.get('tahun') || tahunIni(), 10);
+        return json({ hasil: await sinkronSpse(env, [t]) }, 0);
       }
       if (p === '/detail') {
         const jenis = url.searchParams.get('jenis') === 'swakelola' ? 'swakelola' : 'penyedia';
@@ -253,7 +416,7 @@ export default {
         const daftar = t === 'semua' ? semuaTahun() : [parseInt(t, 10)];
         return json({ hasil: await sinkronBanyak(env, daftar) }, 0);
       }
-      return json({ info: 'API SIRUP IAIN Parepare (arsip D1)', endpoint: ['/tahun', '/paket?tahun=2026', '/riwayat?tahun=2026', '/detail?jenis=penyedia&kode=23363543', '/status'] }, 3600);
+      return json({ info: 'API SIRUP IAIN Parepare (arsip D1)', endpoint: ['/tahun', '/paket?tahun=2026', '/riwayat?tahun=2026', '/detail?jenis=penyedia&kode=23363543', '/spse?tahun=2026', '/status'] }, 3600);
     } catch (e) {
       return json({ error: String(e.message || e) }, 0, 500);
     }
@@ -264,6 +427,10 @@ export default {
     let daftar;
     if (event.cron === '30 19 * * 6') daftar = semuaTahun();                               // Mingguan: semua tahun
     else if (event.cron === '0 19 * * *') daftar = [tahunIni() + 1, tahunIni(), tahunIni() - 1]; // Harian
+    else if (event.cron === '45 * * * *') {                                                   // Per jam: status SPSE
+      ctx.waitUntil(sinkronSpse(env, [tahunIni(), tahunIni() - 1, tahunIni() + 1]));
+      return;
+    }
     else {                                                                                  // Per jam: ulangi yang gagal / belum ada
       const { results } = await env.DB.prepare(`SELECT tahun, (SELECT status FROM sync_log s2 WHERE s2.tahun=s1.tahun ORDER BY id DESC LIMIT 1) AS st
         FROM sync_log s1 GROUP BY tahun`).all();

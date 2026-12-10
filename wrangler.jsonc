@@ -20,7 +20,8 @@
   //  - setiap hari 19:00 UTC = 03:00 WITA  -> tahun lalu, tahun ini, tahun depan
   //  - setiap Sabtu 19:30 UTC = Minggu 03:30 WITA -> semua tahun (2020 s.d. tahun depan)
   //  - setiap jam menit ke-15 -> ulangi tahun yang sinkronnya gagal / belum pernah ada
+  //  - setiap jam menit ke-45 -> cocokkan & perbarui status paket di SPSE Kemenag
   "triggers": {
-    "crons": ["0 19 * * *", "30 19 * * 6", "15 * * * *"]
+    "crons": ["0 19 * * *", "30 19 * * 6", "15 * * * *", "45 * * * *"]
   }
 }
