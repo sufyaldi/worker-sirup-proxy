@@ -233,6 +233,16 @@ export default {
         if (!/^\d{4,12}$/.test(kode)) return json({ error: 'kode tidak valid' }, 60, 400);
         return await apiDetail(request, ctx, jenis, kode);
       }
+      if (p === '/logo') {
+        // Logo IAIN Parepare untuk kop PDF (diteruskan dengan header CORS, cache 7 hari)
+        const cache = caches.default, key = new Request('https://cache.local/logo-iain');
+        const hit = await cache.match(key); if (hit) return hit;
+        const r = await fetch('https://www.iainpare.ac.id/web/image/36058-052d94e0/LOGO%20IAIN.png?height=256');
+        if (!r.ok) return json({ error: 'logo tidak tersedia' }, 60, 502);
+        const res = new Response(r.body, { headers: { 'Content-Type': r.headers.get('Content-Type') || 'image/png', 'Cache-Control': 'public, max-age=604800', ...CORS } });
+        ctx.waitUntil(cache.put(key, res.clone()));
+        return res;
+      }
       if (p === '/status') {
         const { results } = await env.DB.prepare('SELECT * FROM sync_log ORDER BY id DESC LIMIT 20').all();
         return json({ sync: results }, 60);
