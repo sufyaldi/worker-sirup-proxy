@@ -273,7 +273,7 @@ async function spseDetail(jenis, kodeSpse, budget) {
   budget.n++;
   const url = `${SPSE}/${J.page}/${kodeSpse}/${J.detail}`;
   const r = await fetch(url, { headers: { 'User-Agent': SPSE_UA, 'Accept': 'text/html' } });
-  if (!r.ok) return null;
+  if (!r.ok) return { rup: [], satker: '', url, http: r.status };
   const t = strip(await r.text());
   const iR = t.indexOf('Kode RUP Nama Paket Sumber Dana');
   const blokRup = iR > -1 ? t.slice(iR + 31, iR + 700).split(/Tanggal Pembuatan|Tahap Paket|K\/L\/PD|Satuan Kerja/)[0] : '';
@@ -293,7 +293,7 @@ const hpsMasukAkal = (hps, pagu) => { const h = angkaHps(hps); return !h || !pag
 const kataKunci = nama => String(nama).replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 6).join(' ');
 
 async function sinkronSpse(env, tahunList, maxReq = 45) {
-  const db = env.DB, t0 = now(), budget = { n: 0 }, hasil = { diperbarui: 0, ditemukan: 0, dicari: 0, galat: [] };
+  const db = env.DB, t0 = now(), budget = { n: 0 }, hasil = { diperbarui: 0, ditemukan: 0, dicari: 0, galat: [], diag: [] };
   const sesi = {};
   const getSesi = async (jenis, tahun) => (sesi[jenis + tahun] ||= await spseSesi(jenis, tahun, budget));
 
@@ -333,13 +333,15 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
         let rows = [];
         for (const tc of tahunCari) {
           if (budget.n >= maxReq - 3) break;
-          const hasilCari = (await spseCari(await getSesi(jenis, tc), kataKunci(c.nama), budget))
-            .filter(x => !sudah.has(x.kode) && hpsMasukAkal(x.hps, c.pagu));
+          const mentah = await spseCari(await getSesi(jenis, tc), kataKunci(c.nama), budget);
+          const hasilCari = mentah.filter(x => !sudah.has(x.kode) && hpsMasukAkal(x.hps, c.pagu));
+          hasil.diag.push(`${c.kode}@${tc}:r${mentah.length}/h${hasilCari.length}`);
           if (hasilCari.length) { rows = hasilCari; break; }
         }
         for (const x of rows.slice(0, 4)) {
           if (sudah.has(x.kode) || budget.n >= maxReq) continue;
           const d = await spseDetail(jenis, x.kode, budget);
+          hasil.diag.push(`${x.kode}:${d.http ? 'http' + d.http : (d.rup.join(',') || 'rup?')}`);
           if (!d) continue;
           for (const kodeRup of d.rup.filter(k => rupKita.has(k))) {
             await db.prepare(`INSERT INTO spse_paket (kode_rup, kode_spse, jenis, tahun, nama_spse, tahap, hps, nilai_kontrak, metode, satker, url, ditemukan, diperbarui)
@@ -365,7 +367,7 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
   try {
     await db.prepare('INSERT INTO sync_log (tahun, mulai, selesai, baru, ubah, status, pesan) VALUES (0,?,?,?,?,?,?)')
       .bind(t0, now(), hasil.ditemukan, hasil.diperbarui, hasil.galat.length ? 'spse-galat' : 'spse-ok',
-        JSON.stringify({ tahun: tahunList, dicari: hasil.dicari, permintaan: budget.n, galat: hasil.galat.slice(0, 5) }).slice(0, 500)).run();
+        JSON.stringify({ tahun: tahunList, dicari: hasil.dicari, permintaan: budget.n, galat: hasil.galat.slice(0, 3), diag: hasil.diag.slice(0, 12) }).slice(0, 900)).run();
   } catch (e) {}
   console.log('sinkronSpse', JSON.stringify(hasil));
   return hasil;
