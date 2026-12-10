@@ -16,9 +16,10 @@
 const SIRUP = 'https://sirup.inaproc.id/sirup/datatablectr/';
 const KLDI = 'K1';                 // Kementerian Agama
 const SATKER = 'IAIN PAREPARE';    // filter nama satuan kerja
-const TAHUN_AWAL = 2022;
+const TAHUN_AWAL = 2020;
 const CACHE_PAKET = 3 * 3600;      // 3 jam
 const CACHE_TAHUN = 12 * 3600;     // 12 jam
+const CACHE_VER = 'v3';            // naikkan bila logika berubah, agar cache lama tidak dipakai
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -88,7 +89,8 @@ async function hitung(jenis, tahun) {
 
 async function withCache(request, ctx, maxAge, producer) {
   const cache = caches.default;
-  const key = new Request(new URL(request.url).toString(), { method: 'GET' });
+  const u = new URL(request.url); u.searchParams.set('_v', CACHE_VER);
+  const key = new Request(u.toString(), { method: 'GET' });
   const hit = await cache.match(key);
   if (hit) return hit;
   const res = json(await producer(), maxAge);
