@@ -16,7 +16,7 @@
 const SIRUP = 'https://sirup.inaproc.id/sirup/datatablectr/';
 const KLDI = 'K1';                 // Kementerian Agama
 const SATKER = 'IAIN PAREPARE';    // filter nama satuan kerja
-const TAHUN_AWAL = 2020;
+const TAHUN_AWAL = 2022;
 const CACHE_PAKET = 3 * 3600;      // 3 jam
 const CACHE_TAHUN = 12 * 3600;     // 12 jam
 
@@ -78,8 +78,12 @@ async function ambilSemua(jenis, tahun) {
   }));
 }
 
+// Hitung cepat: cukup ambil total record (iTotalDisplayRecords) tanpa data lengkap
 async function hitung(jenis, tahun) {
-  return (await ambilSemua(jenis, tahun)).length;
+  try {
+    const j = await sirupFetch(buildUrl(jenis, tahun, 0, 1));
+    return Number(j.iTotalDisplayRecords || 0);
+  } catch (e) { return 0; }
 }
 
 async function withCache(request, ctx, maxAge, producer) {
@@ -99,11 +103,14 @@ export default {
     try {
       if (url.pathname === '/tahun') {
         return withCache(request, ctx, CACHE_TAHUN, async () => {
-          const akhir = new Date().getFullYear() + 1, list = [];
-          for (let t = akhir; t >= TAHUN_AWAL; t--) {
+          const akhir = new Date().getFullYear() + 1, years = [];
+          for (let t = akhir; t >= TAHUN_AWAL; t--) years.push(t);
+          // semua tahun diproses paralel agar cepat
+          const hasil = await Promise.all(years.map(async t => {
             const [p, s] = await Promise.all([hitung('penyedia', t), hitung('swakelola', t)]);
-            if (p + s > 0) list.push({ tahun: t, penyedia: p, swakelola: s });
-          }
+            return { tahun: t, penyedia: p, swakelola: s };
+          }));
+          const list = hasil.filter(x => x.penyedia + x.swakelola > 0);
           return { satker: SATKER, tahun: list, diperbarui: new Date().toISOString() };
         });
       }
