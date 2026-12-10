@@ -252,7 +252,7 @@ async function spseCari(s, kata, budget) {
     p.append(`columns[${i}][search][value]`, ''); p.append(`columns[${i}][search][regex]`, 'false');
   }
   p.append('order[0][column]', '5'); p.append('order[0][dir]', 'desc');
-  p.append('start', '0'); p.append('length', '25');
+  p.append('start', '0'); p.append('length', '50');
   p.append('search[value]', kata); p.append('search[regex]', 'false');
   p.append('authenticityToken', s.tok);
   budget.n++;
@@ -283,6 +283,13 @@ async function spseDetail(jenis, kodeSpse, budget) {
 }
 
 const nilaiKontrak = s => (/belum dibuat/i.test(s || '') ? null : (s || null));
+// "2,3 M" / "199,6 Jt" / "15 Jt" / "Rp. 1.234.000" -> angka rupiah (perkiraan)
+const angkaHps = s => {
+  s = String(s || '').trim(); const m = s.match(/([\d.,]+)\s*(T|M|Jt|Rb)?/i); if (!m) return 0;
+  const sat = { t: 1e12, m: 1e9, jt: 1e6, rb: 1e3 }[(m[2] || '').toLowerCase()];
+  return sat ? parseFloat(m[1].replace(/\./g, '').replace(',', '.')) * sat : Number(m[1].replace(/[.,]/g, '')) || 0;
+};
+const hpsMasukAkal = (hps, pagu) => { const h = angkaHps(hps); return !h || !pagu || (h <= pagu * 1.02 && h >= pagu * 0.4); };
 const kataKunci = nama => String(nama).replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean).slice(0, 6).join(' ');
 
 async function sinkronSpse(env, tahunList, maxReq = 45) {
@@ -306,7 +313,7 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
     }
     // 2) Cari paket IAIN Parepare yang belum ditemukan (dicoba ulang paling cepat 3 hari sekali)
     const batas = new Date(Date.now() - 3 * 86400000).toISOString();
-    const { results: calon } = await db.prepare(`SELECT p.kode, p.nama, p.metode FROM paket p
+    const { results: calon } = await db.prepare(`SELECT p.kode, p.nama, p.metode, p.pagu FROM paket p
         LEFT JOIN spse_paket s ON s.kode_rup = p.kode
         LEFT JOIN spse_cari c ON c.kode_rup = p.kode
       WHERE p.tahun=? AND p.jenis='penyedia' AND p.aktif=1 AND s.kode_rup IS NULL AND (c.terakhir IS NULL OR c.terakhir < ?)
@@ -318,10 +325,18 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
       if (budget.n >= maxReq - 4) break;
       hasil.dicari++;
       try {
-        const rows = await spseCari(await getSesi(jenis, tahun), kataKunci(c.nama), budget);
         const { results: dikenal } = await db.prepare('SELECT kode_spse FROM spse_paket').all();
         const sudah = new Set(dikenal.map(r => r.kode_spse));
         let ketemu = false;
+        // tender/seleksi besar kadang tercatat di TA sebelumnya (mis. proyek SBSN)
+        const tahunCari = jenis === 'tender' ? [tahun, tahun - 1] : [tahun];
+        let rows = [];
+        for (const tc of tahunCari) {
+          if (budget.n >= maxReq - 3) break;
+          const hasilCari = (await spseCari(await getSesi(jenis, tc), kataKunci(c.nama), budget))
+            .filter(x => !sudah.has(x.kode) && hpsMasukAkal(x.hps, c.pagu));
+          if (hasilCari.length) { rows = hasilCari; break; }
+        }
         for (const x of rows.slice(0, 4)) {
           if (sudah.has(x.kode) || budget.n >= maxReq) continue;
           const d = await spseDetail(jenis, x.kode, budget);
@@ -436,7 +451,9 @@ export default {
         const daftar = t === 'semua' ? semuaTahun() : [parseInt(t, 10)];
         return json({ hasil: await sinkronBanyak(env, daftar) }, 0);
       }
-      return json({ info: 'API SIRUP IAIN Parepare (arsip D1)', endpoint: ['/tahun', '/paket?tahun=2026', '/riwayat?tahun=2026', '/detail?jenis=penyedia&kode=23363543', '/spse?tahun=2026', '/status'] }, 3600);
+      const info = { info: 'API SIRUP IAIN Parepare (arsip D1)', endpoint: ['/tahun', '/paket?tahun=2026', '/riwayat?tahun=2026', '/detail?jenis=penyedia&kode=23363543', '/spse?tahun=2026', '/status'] };
+      // alamat tak dikenal: 404 dengan cache singkat (agar tidak tersimpan lama di browser)
+      return p === '/' ? json(info, 300) : json({ error: 'endpoint tidak ditemukan', ...info }, 30, 404);
     } catch (e) {
       return json({ error: String(e.message || e) }, 0, 500);
     }
@@ -449,7 +466,10 @@ export default {
     else if (event.cron === '0 19 * * *') daftar = [tahunIni() + 1, tahunIni(), tahunIni() - 1]; // Harian
     else if (event.cron === '45 * * * *') {                                                   // Per jam: status SPSE
       await env.DB.prepare('INSERT INTO spse_cari (kode_rup, terakhir) VALUES (?,?) ON CONFLICT(kode_rup) DO UPDATE SET terakhir=excluded.terakhir').bind('__sync__' + tahunIni(), now()).run();
-      ctx.waitUntil(sinkronSpse(env, [tahunIni(), tahunIni() - 1, tahunIni() + 1]));
+      // utamakan tahun berjalan; sisa kuota dipakai untuk tahun-tahun sebelumnya (s.d. TAHUN_AWAL)
+      const urut = [tahunIni(), tahunIni() - 1, tahunIni() + 1];
+      for (let t = tahunIni() - 2; t >= TAHUN_AWAL; t--) urut.push(t);
+      ctx.waitUntil(sinkronSpse(env, urut));
       return;
     }
     else {                                                                                  // Per jam: ulangi yang gagal / belum ada
