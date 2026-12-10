@@ -4,5 +4,22 @@
   "main": "index.js",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
-  "observability": { "enabled": true }
+  "preview_urls": false,
+  "observability": { "enabled": true },
+
+  // Database arsip RUP (Cloudflare D1)
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "sirup-db",
+      "database_id": "bce5f49b-04ac-4cf0-8cb6-e22bc48e391c"
+    }
+  ],
+
+  // Jadwal sinkron (UTC):
+  //  - setiap hari 19:00 UTC = 03:00 WITA  -> tahun lalu, tahun ini, tahun depan
+  //  - setiap Sabtu 19:30 UTC = Minggu 03:30 WITA -> semua tahun (2020 s.d. tahun depan)
+  "triggers": {
+    "crons": ["0 19 * * *", "30 19 * * 6"]
+  }
 }

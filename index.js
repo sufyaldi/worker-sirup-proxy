@@ -1,38 +1,36 @@
 /**
- * Cloudflare Worker — Proxy data SIRUP untuk IAIN Parepare
+ * Cloudflare Worker — SIRUP IAIN Parepare dengan arsip D1
  * -------------------------------------------------------------------------
- * Mengambil data RUP (Penyedia & Swakelola) Kementerian Agama (K1) dari
- * sirup.inaproc.id, menyaring hanya Satker IAIN PAREPARE, lalu menyajikannya
- * sebagai JSON ber-CORS untuk landing page https://sirup.iainpare.ac.id
- *
- * Endpoint:
- *   GET /tahun                 -> daftar tahun anggaran yang punya data + jumlah paket
- *   GET /paket?tahun=2026      -> paket penyedia + swakelola tahun tsb.
- *
- * Deploy: Cloudflare Dashboard > Workers & Pages > Create Worker > tempel kode ini > Deploy.
- * (opsional) Tambah Custom Domain, mis. api-sirup.iainpare.ac.id
+ * - Cron: sinkronisasi data RUP dari sirup.inaproc.id ke D1 (binding: DB)
+ * - API publik (dibaca landing page https://sirup.iainpare.ac.id):
+ *     GET /tahun                  daftar tahun + jumlah paket (dari D1)
+ *     GET /paket?tahun=2026       paket aktif tahun tsb. (dari D1)
+ *     GET /riwayat?tahun=2026     riwayat perubahan paket (dari D1)
+ *     GET /status                 log sinkronisasi terakhir
+ * - Admin:
+ *     GET /sync?key=RAHASIA&tahun=2026   sinkron satu tahun
+ *     GET /sync?key=RAHASIA&tahun=semua  sinkron semua tahun
+ *   (key = secret SYNC_KEY di Settings > Variables and secrets)
  */
 
 const SIRUP = 'https://sirup.inaproc.id/sirup/datatablectr/';
-const KLDI = 'K1';                 // Kementerian Agama
-const SATKER = 'IAIN PAREPARE';    // filter nama satuan kerja
+const KLDI = 'K1';                   // Kementerian Agama
+const SATKER = 'IAIN PAREPARE';
 const TAHUN_AWAL = 2020;
-const CACHE_PAKET = 3 * 3600;      // 3 jam
-const CACHE_TAHUN = 12 * 3600;     // 12 jam
-const CACHE_VER = 'v3';            // naikkan bila logika berubah, agar cache lama tidak dipakai
+const CACHE_API = 300;               // cache respons publik 5 menit (data dari D1)
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
 };
+const json = (data, maxAge = CACHE_API, status = 200) => new Response(JSON.stringify(data), {
+  status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': `public, max-age=${maxAge}`, ...CORS },
+});
+const now = () => new Date().toISOString();
+const tahunIni = () => new Date().getFullYear();
 
-function json(data, maxAge) {
-  return new Response(JSON.stringify(data), {
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': `public, max-age=${maxAge}`, ...CORS },
-  });
-}
-
+/* ------------------------------ SIRUP ------------------------------ */
 function buildUrl(jenis, tahun, start, length) {
   const p = new URLSearchParams({
     idKldi: KLDI, tahun: String(tahun), sEcho: '1', iColumns: '8', sColumns: '',
@@ -47,15 +45,14 @@ function buildUrl(jenis, tahun, start, length) {
 }
 
 async function sirupFetch(url) {
-  const r = await fetch(url, {
-    headers: { 'User-Agent': 'Mozilla/5.0 (IAIN Parepare SIRUP Portal)', 'Accept': 'application/json, text/javascript, */*', 'X-Requested-With': 'XMLHttpRequest' },
-    cf: { cacheTtl: 600 },
-  });
+  const r = await fetch(url, { headers: {
+    'User-Agent': 'Mozilla/5.0 (IAIN Parepare SIRUP Portal)', 'Accept': 'application/json, text/javascript, */*', 'X-Requested-With': 'XMLHttpRequest',
+  } });
   if (!r.ok) throw new Error('SIRUP HTTP ' + r.status);
   return r.json();
 }
 
-async function ambilSemua(jenis, tahun) {
+async function ambilSirup(jenis, tahun) {
   const size = 500; let start = 0, rows = [], total = Infinity;
   while (start < total && start < 5000) {
     const j = await sirupFetch(buildUrl(jenis, tahun, start, size));
@@ -64,69 +61,151 @@ async function ambilSemua(jenis, tahun) {
     start += size;
     if (!j.aaData || j.aaData.length === 0) break;
   }
-  const isSatker = r => String(r[1] || '').toUpperCase().startsWith(SATKER);
+  const ok = r => String(r[1] || '').toUpperCase().startsWith(SATKER);
   if (jenis === 'penyedia') {
     // [id, satker, nama, pagu, metode, sumberDana, kodeRup, waktuPemilihan]
-    return rows.filter(isSatker).map(r => ({
-      kode: String(r[6] || r[0]), nama: String(r[2] || '').trim(), pagu: Number(r[3] || 0),
-      metode: String(r[4] || '-'), sumberDana: String(r[5] || '-'), waktu: String(r[7] || '-'), satker: String(r[1] || ''),
-    }));
+    return rows.filter(ok).map(r => ({ kode: String(r[6] || r[0]), jenis, tahun, nama: String(r[2] || '').trim(), pagu: Number(r[3] || 0),
+      metode: String(r[4] || '-'), sumber_dana: String(r[5] || '-'), waktu: String(r[7] || '-'), satker: String(r[1] || '') }));
   }
-  // swakelola: [id, satker, nama, pagu, sumberDana, kodeRup, waktuPelaksanaan, -]
-  return rows.filter(isSatker).map(r => ({
-    kode: String(r[5] || r[0]), nama: String(r[2] || '').trim(), pagu: Number(r[3] || 0),
-    metode: 'Swakelola', sumberDana: String(r[4] || '-'), waktu: String(r[6] || '-'), satker: String(r[1] || ''),
-  }));
+  // swakelola: [id, satker, nama, pagu, sumberDana, kodeRup, waktu, -]
+  return rows.filter(ok).map(r => ({ kode: String(r[5] || r[0]), jenis, tahun, nama: String(r[2] || '').trim(), pagu: Number(r[3] || 0),
+    metode: 'Swakelola', sumber_dana: String(r[4] || '-'), waktu: String(r[6] || '-'), satker: String(r[1] || '') }));
 }
 
-// Hitung cepat: cukup ambil total record (iTotalDisplayRecords) tanpa data lengkap
-async function hitung(jenis, tahun) {
+/* ------------------------------ SINKRON ------------------------------ */
+const KOLOM = ['nama', 'pagu', 'metode', 'sumber_dana', 'waktu', 'satker'];
+
+async function sinkronTahun(env, tahun) {
+  const db = env.DB, t0 = now();
+  const log = await db.prepare('INSERT INTO sync_log (tahun, mulai, status) VALUES (?, ?, ?) RETURNING id').bind(tahun, t0, 'proses').first();
   try {
-    const j = await sirupFetch(buildUrl(jenis, tahun, 0, 1));
-    return Number(j.iTotalDisplayRecords || 0);
-  } catch (e) { return 0; }
+    const [pen, swa] = await Promise.all([ambilSirup('penyedia', tahun), ambilSirup('swakelola', tahun)]);
+    const baruList = pen.concat(swa);
+
+    const { results: lama } = await db.prepare('SELECT * FROM paket WHERE tahun = ?').bind(tahun).all();
+    const mapLama = new Map(lama.map(r => [r.kode + '|' + r.jenis, r]));
+    const seen = new Set();
+    const st = []; let nBaru = 0, nUbah = 0, nHapus = 0;
+
+    for (const p of baruList) {
+      const key = p.kode + '|' + p.jenis; if (seen.has(key)) continue; seen.add(key);
+      const old = mapLama.get(key);
+      if (!old) {
+        nBaru++;
+        st.push(db.prepare(`INSERT INTO paket (kode, jenis, tahun, nama, pagu, metode, sumber_dana, waktu, satker, aktif, first_seen, last_seen)
+          VALUES (?,?,?,?,?,?,?,?,?,1,?,?) ON CONFLICT(kode, jenis) DO UPDATE SET tahun=excluded.tahun, nama=excluded.nama, pagu=excluded.pagu,
+          metode=excluded.metode, sumber_dana=excluded.sumber_dana, waktu=excluded.waktu, satker=excluded.satker, aktif=1, last_seen=excluded.last_seen`)
+          .bind(p.kode, p.jenis, tahun, p.nama, p.pagu, p.metode, p.sumber_dana, p.waktu, p.satker, t0, t0));
+        if (lama.length) st.push(db.prepare('INSERT INTO riwayat (kode, jenis, tahun, aksi, nilai_baru, waktu) VALUES (?,?,?,?,?,?)')
+          .bind(p.kode, p.jenis, tahun, 'baru', `${p.nama} | Rp ${p.pagu}`, t0));
+        continue;
+      }
+      const beda = KOLOM.filter(k => String(old[k] ?? '') !== String(p[k] ?? ''));
+      if (beda.length) nUbah++;
+      for (const k of beda) st.push(db.prepare('INSERT INTO riwayat (kode, jenis, tahun, aksi, kolom, nilai_lama, nilai_baru, waktu) VALUES (?,?,?,?,?,?,?,?)')
+        .bind(p.kode, p.jenis, tahun, 'ubah', k, String(old[k] ?? ''), String(p[k] ?? ''), t0));
+      if (!old.aktif) st.push(db.prepare('INSERT INTO riwayat (kode, jenis, tahun, aksi, waktu) VALUES (?,?,?,?,?)').bind(p.kode, p.jenis, tahun, 'aktif_lagi', t0));
+      st.push(db.prepare('UPDATE paket SET nama=?, pagu=?, metode=?, sumber_dana=?, waktu=?, satker=?, aktif=1, last_seen=? WHERE kode=? AND jenis=?')
+        .bind(p.nama, p.pagu, p.metode, p.sumber_dana, p.waktu, p.satker, t0, p.kode, p.jenis));
+    }
+    // Paket yang tidak lagi muncul di SIRUP -> nonaktif (tetap diarsipkan)
+    for (const old of lama) {
+      if (old.aktif && !seen.has(old.kode + '|' + old.jenis)) {
+        nHapus++;
+        st.push(db.prepare('UPDATE paket SET aktif=0 WHERE kode=? AND jenis=?').bind(old.kode, old.jenis));
+        st.push(db.prepare('INSERT INTO riwayat (kode, jenis, tahun, aksi, nilai_lama, waktu) VALUES (?,?,?,?,?,?)')
+          .bind(old.kode, old.jenis, tahun, 'hapus', `${old.nama} | Rp ${old.pagu}`, t0));
+      }
+    }
+    // Pengaman: bila SIRUP mengembalikan 0 paket padahal arsip ada, jangan nonaktifkan semuanya
+    if (baruList.length === 0 && lama.some(r => r.aktif)) throw new Error('SIRUP mengembalikan 0 paket; sinkron dibatalkan agar arsip aman');
+
+    for (let i = 0; i < st.length; i += 80) await db.batch(st.slice(i, i + 80));
+    await db.prepare('UPDATE sync_log SET selesai=?, penyedia=?, swakelola=?, baru=?, ubah=?, hapus=?, status=? WHERE id=?')
+      .bind(now(), pen.length, swa.length, nBaru, nUbah, nHapus, 'ok', log.id).run();
+    return { tahun, status: 'ok', penyedia: pen.length, swakelola: swa.length, baru: nBaru, ubah: nUbah, hapus: nHapus };
+  } catch (e) {
+    await db.prepare('UPDATE sync_log SET selesai=?, status=?, pesan=? WHERE id=?').bind(now(), 'gagal', String(e.message || e).slice(0, 500), log.id).run();
+    return { tahun, status: 'gagal', pesan: String(e.message || e) };
+  }
 }
 
-async function withCache(request, ctx, maxAge, producer) {
-  const cache = caches.default;
-  const u = new URL(request.url); u.searchParams.set('_v', CACHE_VER);
-  const key = new Request(u.toString(), { method: 'GET' });
-  const hit = await cache.match(key);
-  if (hit) return hit;
-  const res = json(await producer(), maxAge);
-  ctx.waitUntil(cache.put(key, res.clone()));
-  return res;
+async function sinkronBanyak(env, daftar) {
+  const hasil = [];
+  for (const t of daftar) hasil.push(await sinkronTahun(env, t)); // berurutan agar ramah ke SIRUP
+  return hasil;
+}
+const semuaTahun = () => { const a = []; for (let t = tahunIni() + 1; t >= TAHUN_AWAL; t--) a.push(t); return a; };
+
+/* ------------------------------ API BACA ------------------------------ */
+async function apiTahun(env) {
+  const { results } = await env.DB.prepare(`SELECT tahun,
+      SUM(CASE WHEN jenis='penyedia' THEN 1 ELSE 0 END) AS penyedia,
+      SUM(CASE WHEN jenis='swakelola' THEN 1 ELSE 0 END) AS swakelola
+    FROM paket WHERE aktif=1 GROUP BY tahun ORDER BY tahun DESC`).all();
+  const last = await env.DB.prepare("SELECT MAX(selesai) AS t FROM sync_log WHERE status='ok'").first();
+  return { satker: SATKER, tahun: results, diperbarui: last?.t || null, sumber: 'D1 (arsip SIRUP LKPP)' };
 }
 
+async function apiPaket(env, ctx, tahun) {
+  let { results } = await env.DB.prepare('SELECT kode, jenis, nama, pagu, metode, sumber_dana, waktu, satker FROM paket WHERE tahun=? AND aktif=1').bind(tahun).all();
+  // Belum pernah disinkron? ambil sekarang agar halaman tidak kosong
+  if (!results.length) {
+    const pernah = await env.DB.prepare("SELECT 1 FROM sync_log WHERE tahun=? AND status='ok' LIMIT 1").bind(tahun).first();
+    if (!pernah) { await sinkronTahun(env, tahun);
+      ({ results } = await env.DB.prepare('SELECT kode, jenis, nama, pagu, metode, sumber_dana, waktu, satker FROM paket WHERE tahun=? AND aktif=1').bind(tahun).all()); }
+  }
+  const last = await env.DB.prepare("SELECT selesai FROM sync_log WHERE tahun=? AND status='ok' ORDER BY id DESC LIMIT 1").bind(tahun).first();
+  const map = r => ({ kode: r.kode, nama: r.nama, pagu: r.pagu, metode: r.metode, sumberDana: r.sumber_dana, waktu: r.waktu, satker: r.satker });
+  return { satker: SATKER, tahun,
+    penyedia: results.filter(r => r.jenis === 'penyedia').map(map),
+    swakelola: results.filter(r => r.jenis === 'swakelola').map(map),
+    sumber: 'https://sirup.inaproc.id', diperbarui: last?.selesai || now() };
+}
+
+async function apiRiwayat(env, tahun) {
+  const q = tahun
+    ? env.DB.prepare('SELECT r.*, p.nama FROM riwayat r LEFT JOIN paket p ON p.kode=r.kode AND p.jenis=r.jenis WHERE r.tahun=? ORDER BY r.id DESC LIMIT 300').bind(tahun)
+    : env.DB.prepare('SELECT r.*, p.nama FROM riwayat r LEFT JOIN paket p ON p.kode=r.kode AND p.jenis=r.jenis ORDER BY r.id DESC LIMIT 300');
+  return { riwayat: (await q.all()).results };
+}
+
+/* ------------------------------ HANDLER ------------------------------ */
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
-    const url = new URL(request.url);
+    const url = new URL(request.url), p = url.pathname;
     try {
-      if (url.pathname === '/tahun') {
-        return withCache(request, ctx, CACHE_TAHUN, async () => {
-          const akhir = new Date().getFullYear() + 1, years = [];
-          for (let t = akhir; t >= TAHUN_AWAL; t--) years.push(t);
-          // semua tahun diproses paralel agar cepat
-          const hasil = await Promise.all(years.map(async t => {
-            const [p, s] = await Promise.all([hitung('penyedia', t), hitung('swakelola', t)]);
-            return { tahun: t, penyedia: p, swakelola: s };
-          }));
-          const list = hasil.filter(x => x.penyedia + x.swakelola > 0);
-          return { satker: SATKER, tahun: list, diperbarui: new Date().toISOString() };
-        });
+      if (p === '/tahun') return json(await apiTahun(env));
+      if (p === '/paket') {
+        const t = parseInt(url.searchParams.get('tahun') || tahunIni(), 10);
+        if (!(t >= TAHUN_AWAL && t <= tahunIni() + 1)) return json({ error: 'tahun tidak valid' }, 60, 400);
+        return json(await apiPaket(env, ctx, t));
       }
-      if (url.pathname === '/paket') {
-        const tahun = parseInt(url.searchParams.get('tahun') || new Date().getFullYear(), 10);
-        if (!(tahun >= TAHUN_AWAL && tahun <= new Date().getFullYear() + 1)) return json({ error: 'tahun tidak valid' }, 60);
-        return withCache(request, ctx, CACHE_PAKET, async () => {
-          const [penyedia, swakelola] = await Promise.all([ambilSemua('penyedia', tahun), ambilSemua('swakelola', tahun)]);
-          return { satker: SATKER, tahun, penyedia, swakelola, sumber: 'https://sirup.inaproc.id', diperbarui: new Date().toISOString() };
-        });
+      if (p === '/riwayat') {
+        const t = parseInt(url.searchParams.get('tahun') || '0', 10) || null;
+        return json(await apiRiwayat(env, t));
       }
-      return json({ info: 'Proxy SIRUP IAIN Parepare', endpoint: ['/tahun', '/paket?tahun=2026'] }, 3600);
+      if (p === '/status') {
+        const { results } = await env.DB.prepare('SELECT * FROM sync_log ORDER BY id DESC LIMIT 20').all();
+        return json({ sync: results }, 60);
+      }
+      if (p === '/sync') {
+        if (!env.SYNC_KEY || url.searchParams.get('key') !== env.SYNC_KEY) return json({ error: 'tidak diizinkan' }, 0, 403);
+        const t = url.searchParams.get('tahun') || String(tahunIni());
+        const daftar = t === 'semua' ? semuaTahun() : [parseInt(t, 10)];
+        return json({ hasil: await sinkronBanyak(env, daftar) }, 0);
+      }
+      return json({ info: 'API SIRUP IAIN Parepare (arsip D1)', endpoint: ['/tahun', '/paket?tahun=2026', '/riwayat?tahun=2026', '/status'] }, 3600);
     } catch (e) {
-      return new Response(JSON.stringify({ error: String(e.message || e) }), { status: 502, headers: { 'Content-Type': 'application/json', ...CORS } });
+      return json({ error: String(e.message || e) }, 0, 500);
     }
+  },
+
+  // Cron Trigger (lihat wrangler.jsonc)
+  async scheduled(event, env, ctx) {
+    // Harian: tahun lalu, tahun ini, tahun depan. Mingguan (Minggu): semua tahun.
+    const daftar = event.cron === '30 19 * * 6' ? semuaTahun() : [tahunIni() + 1, tahunIni(), tahunIni() - 1];
+    ctx.waitUntil(sinkronBanyak(env, daftar));
   },
 };
