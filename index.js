@@ -383,7 +383,16 @@ export default {
       if (p === '/spse') {
         const t = parseInt(url.searchParams.get('tahun') || tahunIni(), 10);
         if (!(t >= TAHUN_AWAL && t <= tahunIni() + 1)) return json({ error: 'tahun tidak valid' }, 60, 400);
-        return json(await apiSpse(env, t));
+        // Pemicu otomatis: bila tahun ini belum disinkron >50 menit, jalankan 1 putaran singkat di latar belakang
+        const tanda = '__sync__' + t, mk = await env.DB.prepare('SELECT terakhir FROM spse_cari WHERE kode_rup=?').bind(tanda).first();
+        const sinkronJalan = !mk || (Date.now() - Date.parse(mk.terakhir)) > 50 * 60000;
+        if (sinkronJalan) {
+          await env.DB.prepare('INSERT INTO spse_cari (kode_rup, terakhir) VALUES (?,?) ON CONFLICT(kode_rup) DO UPDATE SET terakhir=excluded.terakhir').bind(tanda, now()).run();
+          ctx.waitUntil(sinkronSpse(env, [t], 22));
+        }
+        const data = await apiSpse(env, t);
+        data.sinkronBerjalan = sinkronJalan;
+        return json(data, sinkronJalan ? 30 : CACHE_API);
       }
       if (p === '/sync-spse') {
         if (!env.SYNC_KEY || url.searchParams.get('key') !== env.SYNC_KEY) return json({ error: 'tidak diizinkan' }, 0, 403);
@@ -428,6 +437,7 @@ export default {
     if (event.cron === '30 19 * * 6') daftar = semuaTahun();                               // Mingguan: semua tahun
     else if (event.cron === '0 19 * * *') daftar = [tahunIni() + 1, tahunIni(), tahunIni() - 1]; // Harian
     else if (event.cron === '45 * * * *') {                                                   // Per jam: status SPSE
+      await env.DB.prepare('INSERT INTO spse_cari (kode_rup, terakhir) VALUES (?,?) ON CONFLICT(kode_rup) DO UPDATE SET terakhir=excluded.terakhir').bind('__sync__' + tahunIni(), now()).run();
       ctx.waitUntil(sinkronSpse(env, [tahunIni(), tahunIni() - 1, tahunIni() + 1]));
       return;
     }
