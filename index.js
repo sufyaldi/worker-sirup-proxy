@@ -302,7 +302,7 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
         const x = rows.find(r => r.kode === s.kode_spse);
         if (x) { await db.prepare('UPDATE spse_paket SET nama_spse=?, tahap=?, hps=?, nilai_kontrak=?, metode=?, diperbarui=? WHERE kode_spse=?')
           .bind(x.nama, x.tahap, x.hps, nilaiKontrak(x.kontrak), x.metode, t0, s.kode_spse).run(); hasil.diperbarui++; }
-      } catch (e) { hasil.galat.push(String(e.message || e)); break; }
+      } catch (e) { hasil.galat.push('refresh ' + s.kode_spse + ': ' + String(e.message || e).slice(0, 160)); break; }
     }
     // 2) Cari paket IAIN Parepare yang belum ditemukan (dicoba ulang paling cepat 3 hari sekali)
     const batas = new Date(Date.now() - 3 * 86400000).toISOString();
@@ -330,7 +330,7 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
             await db.prepare(`INSERT INTO spse_paket (kode_rup, kode_spse, jenis, tahun, nama_spse, tahap, hps, nilai_kontrak, metode, satker, url, ditemukan, diperbarui)
               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(kode_rup) DO UPDATE SET kode_spse=excluded.kode_spse, tahap=excluded.tahap, hps=excluded.hps,
               nilai_kontrak=excluded.nilai_kontrak, diperbarui=excluded.diperbarui`)
-              .bind(kodeRup, x.kode, jenis, tahun, x.nama, x.tahap, x.hps, nilaiKontrak(x.kontrak), x.metode, d.satker, d.url, t0, t0).run();
+              .bind(kodeRup, x.kode, jenis, tahun, x.nama ?? null, x.tahap ?? null, x.hps ?? null, nilaiKontrak(x.kontrak), x.metode ?? null, d.satker ?? null, d.url ?? null, t0, t0).run();
             await db.prepare('DELETE FROM spse_cari WHERE kode_rup=?').bind(kodeRup).run();
             hasil.ditemukan++; if (kodeRup === c.kode) ketemu = true;
           }
@@ -338,10 +338,20 @@ async function sinkronSpse(env, tahunList, maxReq = 45) {
           if (ketemu) break;
         }
         if (!ketemu) await db.prepare('INSERT INTO spse_cari (kode_rup, terakhir) VALUES (?,?) ON CONFLICT(kode_rup) DO UPDATE SET terakhir=excluded.terakhir, percobaan=percobaan+1').bind(c.kode, t0).run();
-      } catch (e) { hasil.galat.push(String(e.message || e)); break; }
+      } catch (e) {
+        hasil.galat.push(c.kode + ': ' + String(e.message || e).slice(0, 160));
+        if (/token|sesi|HTTP 4|HTTP 5/i.test(String(e.message || e))) break;   // sesi bermasalah: hentikan putaran
+      }
     }
   }
   hasil.permintaan = budget.n;
+  // catat hasil ke sync_log (tahun=0 menandai sinkron SPSE) agar bisa dilihat di /status
+  try {
+    await db.prepare('INSERT INTO sync_log (tahun, mulai, selesai, baru, ubah, status, pesan) VALUES (0,?,?,?,?,?,?)')
+      .bind(t0, now(), hasil.ditemukan, hasil.diperbarui, hasil.galat.length ? 'spse-galat' : 'spse-ok',
+        JSON.stringify({ tahun: tahunList, dicari: hasil.dicari, permintaan: budget.n, galat: hasil.galat.slice(0, 5) }).slice(0, 500)).run();
+  } catch (e) {}
+  console.log('sinkronSpse', JSON.stringify(hasil));
   return hasil;
 }
 
@@ -388,7 +398,7 @@ export default {
         const sinkronJalan = !mk || (Date.now() - Date.parse(mk.terakhir)) > 50 * 60000;
         if (sinkronJalan) {
           await env.DB.prepare('INSERT INTO spse_cari (kode_rup, terakhir) VALUES (?,?) ON CONFLICT(kode_rup) DO UPDATE SET terakhir=excluded.terakhir').bind(tanda, now()).run();
-          ctx.waitUntil(sinkronSpse(env, [t], 22));
+          ctx.waitUntil(sinkronSpse(env, [t], 14));
         }
         const data = await apiSpse(env, t);
         data.sinkronBerjalan = sinkronJalan;
